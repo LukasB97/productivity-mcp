@@ -25,7 +25,10 @@ public sealed class EmailContentService
     public static MimeMessage Compose(string account, OutgoingEmail value)
     {
         var message = new MimeMessage();
-        message.From.Add(MailboxAddress.Parse(account));
+        var sender = MailboxAddress.Parse(account);
+        message.From.Add(sender);
+        if (!string.IsNullOrWhiteSpace(sender.Domain))
+            message.MessageId = MimeKit.Utils.MimeUtils.GenerateMessageId(sender.Domain);
         Add(message.To, value.To);
         Add(message.Cc, value.Cc);
         Add(message.Bcc, value.Bcc);
@@ -56,7 +59,10 @@ public sealed class EmailContentService
     public static MimeMessage ComposeDraft(string account, EmailDraftInput value)
     {
         var message = new MimeMessage();
-        message.From.Add(MailboxAddress.Parse(account));
+        var sender = MailboxAddress.Parse(account);
+        message.From.Add(sender);
+        if (!string.IsNullOrWhiteSpace(sender.Domain))
+            message.MessageId = MimeKit.Utils.MimeUtils.GenerateMessageId(sender.Domain);
         Add(message.To, value.To);
         Add(message.Cc, value.Cc);
         Add(message.Bcc, value.Bcc);
