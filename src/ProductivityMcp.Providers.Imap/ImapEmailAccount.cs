@@ -70,9 +70,12 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
             while (matched.Count < pageSize && scanned < uids.Length)
             {
                 var chunk = uids.Skip(scanned).Take(pageSize).ToArray();
+                var chunkSet = chunk.ToHashSet();
                 scanned += chunk.Length;
                 var summaries = await folder.FetchAsync(chunk, request, cancellationToken).ConfigureAwait(false);
-                matched.AddRange(summaries.Where(scope.Matches).OrderByDescending(summary => summary.UniqueId.Id));
+                matched.AddRange(summaries
+                    .Where(summary => chunkSet.Contains(summary.UniqueId) && scope.Matches(summary))
+                    .OrderByDescending(summary => summary.UniqueId.Id));
             }
 
             pools.Add(new FolderPool(folder, matched, scanned >= uids.Length, saved?.Below));
@@ -214,7 +217,10 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
     {
         await using var session = await OpenAsync(cancellationToken).ConfigureAwait(false);
         var (folder, uid) = await LocateAsync(session, messageId, FolderAccess.ReadOnly, cancellationToken).ConfigureAwait(false);
-        var summary = (await folder.FetchAsync([uid], new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure), cancellationToken).ConfigureAwait(false)).Single();
+        var summary = SelectSummary(
+                await folder.FetchAsync([uid], new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure), cancellationToken).ConfigureAwait(false),
+                uid)
+            ?? throw MailIds.NotFound(messageId);
         var part = summary.BodyParts.FirstOrDefault(item => item.PartSpecifier == attachmentId)
             ?? throw new KeyNotFoundException("Email attachment was not found.");
         // Partial BODY[n] fetches are not decoded consistently across servers; locating the part in
@@ -297,35 +303,42 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
         var password = await catalog.ReadPasswordAsync(account, cancellationToken).ConfigureAwait(false);
         await ImapSession.SendAsync(account, password, mime, cancellationToken).ConfigureAwait(false);
 
-        (IMailFolder Folder, UniqueId Uid)? stored = null;
-        var sent = await session.SpecialAsync(SpecialFolder.Sent, cancellationToken).ConfigureAwait(false);
-        if (session.IsGmail)
+        var receipt = Receipt(mime);
+        return await RunAfterSendAsync(async () =>
         {
-            // Gmail files SMTP submissions into "Sent" itself; appending would duplicate them.
-            stored = await FindByMessageIdAsync(session, sent, mime.MessageId, retries: 5, cancellationToken).ConfigureAwait(false);
-        }
-        else if (sent is not null)
-        {
-            await ImapSession.OpenAsync(sent, FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
-            var uid = await sent.AppendAsync(new AppendRequest(mime, MessageFlags.Seen), cancellationToken).ConfigureAwait(false);
-            stored = uid is { } appended
-                ? (sent, appended)
-                : await FindByMessageIdAsync(session, sent, mime.MessageId, retries: 0, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (stored is { } location)
-        {
-            try
+            (IMailFolder Folder, UniqueId Uid)? stored = null;
+            var sent = await session.SpecialAsync(SpecialFolder.Sent, cancellationToken).ConfigureAwait(false);
+            if (session.IsGmail)
             {
-                return await ReadAsync(session, location, EmailContentFormat.Plain, false, cancellationToken).ConfigureAwait(false);
+                // Gmail files SMTP submissions into "Sent" itself; appending would duplicate them.
+                stored = await FindByMessageIdAsync(session, sent, mime.MessageId, retries: 5, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception exception) when (exception is not OperationCanceledException && MailOperation.Translate(exception) is not null)
+            else if (sent is not null)
             {
-                // The message was sent. A failed read-back must not report the send as failed.
+                await ImapSession.OpenAsync(sent, FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+                var uid = await sent.AppendAsync(new AppendRequest(mime, MessageFlags.Seen), cancellationToken).ConfigureAwait(false);
+                stored = uid is { } appended
+                    ? (sent, appended)
+                    : await FindByMessageIdAsync(session, sent, mime.MessageId, retries: 0, cancellationToken).ConfigureAwait(false);
             }
-        }
 
-        return Receipt(mime);
+            return stored is { } location
+                ? await ReadAsync(session, location, EmailContentFormat.Plain, false, cancellationToken).ConfigureAwait(false)
+                : receipt;
+        }, receipt).ConfigureAwait(false);
+    }
+
+    internal static async Task<T> RunAfterSendAsync<T>(Func<Task<T>> operation, T fallback)
+    {
+        try
+        {
+            return await operation().ConfigureAwait(false);
+        }
+        catch (Exception exception) when (MailOperation.Translate(exception) is not null)
+        {
+            // The message was already accepted by SMTP; post-send storage or cleanup failures must not report the send as failed.
+            return fallback;
+        }
     }
 
     private EmailMessage Receipt(MimeMessage mime) => new(
@@ -484,9 +497,11 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
             .OrderByDescending(uid => uid.Id)
             .ToArray();
         var pageUids = uids.Take(pageSize).ToArray();
+        var pageSet = pageUids.ToHashSet();
         var summaries = pageUids.Length == 0
             ? []
             : (await drafts.FetchAsync(pageUids, FetchRequest(session), cancellationToken).ConfigureAwait(false))
+                .Where(summary => pageSet.Contains(summary.UniqueId))
                 .OrderByDescending(summary => summary.UniqueId.Id).ToArray();
         var next = uids.Length > pageUids.Length
             ? string.Create(CultureInfo.InvariantCulture, $"{drafts.UidValidity}.{pageUids[^1].Id}")
@@ -501,7 +516,7 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
         if (!string.IsNullOrWhiteSpace(value.ReplyToMessageId))
             await ApplyReplyAsync(session, mime, value.ReplyToMessageId, cancellationToken).ConfigureAwait(false);
         var drafts = await DraftsFolderAsync(session, FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
-        return await StoreDraftAsync(session, drafts, mime, cancellationToken).ConfigureAwait(false);
+        return (await StoreDraftAsync(session, drafts, mime, cancellationToken).ConfigureAwait(false)).Draft;
     }
 
     public async Task<EmailDraft> UpdateDraftAsync(string draftId, EmailDraftPatch patch, CancellationToken cancellationToken)
@@ -527,8 +542,9 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
 
         // IMAP messages are immutable: store the new version (same Message-ID, so the draft id is
         // stable) before removing the old one, so a failure never loses the draft.
-        var stored = await StoreDraftAsync(session, drafts, mime, cancellationToken).ConfigureAwait(false);
-        await DeleteDraftAsync(session, drafts, uid, cancellationToken).ConfigureAwait(false);
+        var (stored, storedUid) = await StoreDraftAsync(session, drafts, mime, cancellationToken).ConfigureAwait(false);
+        if (storedUid != uid)
+            await DeleteDraftAsync(session, drafts, uid, cancellationToken).ConfigureAwait(false);
         return stored;
     }
 
@@ -545,18 +561,23 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
 
         mime.MessageId = MimeKit.Utils.MimeUtils.GenerateMessageId(DomainOf(account.Email));
         var sent = await DeliverAsync(session, mime, cancellationToken).ConfigureAwait(false);
-        await ImapSession.OpenAsync(drafts, FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
-        await DeleteDraftAsync(session, drafts, uid, cancellationToken).ConfigureAwait(false);
+        await RunAfterSendAsync(async () =>
+        {
+            await ImapSession.OpenAsync(drafts, FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+            await DeleteDraftAsync(session, drafts, uid, cancellationToken).ConfigureAwait(false);
+            return true;
+        }, false).ConfigureAwait(false);
         return sent;
     }
 
-    private async Task<EmailDraft> StoreDraftAsync(ImapSession session, IMailFolder drafts, MimeMessage mime, CancellationToken cancellationToken)
+    private async Task<(EmailDraft Draft, UniqueId Uid)> StoreDraftAsync(ImapSession session, IMailFolder drafts, MimeMessage mime, CancellationToken cancellationToken)
     {
         await ImapSession.OpenAsync(drafts, FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
         var uid = await drafts.AppendAsync(new AppendRequest(mime, MessageFlags.Draft | MessageFlags.Seen), cancellationToken).ConfigureAwait(false)
             ?? await FindDraftAsync(drafts, mime.MessageId ?? "", cancellationToken).ConfigureAwait(false);
-        var summary = (await drafts.FetchAsync([uid], FetchRequest(session), cancellationToken).ConfigureAwait(false)).Single();
-        return ToDraft(session, drafts, summary);
+        var summary = SelectSummary(await drafts.FetchAsync([uid], FetchRequest(session), cancellationToken).ConfigureAwait(false), uid)
+            ?? throw new KeyNotFoundException($"The email draft '{mime.MessageId}' was not found.");
+        return (ToDraft(session, drafts, summary), uid);
     }
 
     private static async Task DeleteDraftAsync(ImapSession session, IMailFolder drafts, UniqueId uid, CancellationToken cancellationToken)
@@ -585,14 +606,9 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
         return await ImapSession.OpenAsync(drafts, access, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<UniqueId> FindDraftAsync(IMailFolder drafts, string draftId, CancellationToken cancellationToken)
-    {
-        var uids = await drafts.SearchAsync(
-            SearchQuery.HeaderContains("Message-ID", draftId).And(SearchQuery.NotDeleted), cancellationToken).ConfigureAwait(false);
-        return uids.Count == 0
-            ? throw new KeyNotFoundException($"The email draft '{draftId}' was not found.")
-            : uids.Max();
-    }
+    private static async Task<UniqueId> FindDraftAsync(IMailFolder drafts, string draftId, CancellationToken cancellationToken) =>
+        await FindExactMessageIdAsync(drafts, draftId, cancellationToken).ConfigureAwait(false)
+        ?? throw new KeyNotFoundException($"The email draft '{draftId}' was not found.");
 
     // ---------------------------------------------------------------- labels
 
@@ -749,18 +765,50 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
     private static async Task<(IMailFolder Folder, UniqueId Uid)?> FindByMessageIdAsync(
         ImapSession session, IMailFolder? folder, string? messageId, int retries, CancellationToken cancellationToken)
     {
-        if (folder is null || string.IsNullOrWhiteSpace(messageId)) return null;
+        if (folder is null || NormalizeMessageId(messageId).Length == 0) return null;
         for (var attempt = 0; ; attempt++)
         {
             await ImapSession.OpenAsync(folder, FolderAccess.ReadOnly, cancellationToken).ConfigureAwait(false);
-            var uids = await folder.SearchAsync(SearchQuery.HeaderContains("Message-ID", messageId), cancellationToken).ConfigureAwait(false);
-            if (uids.Count > 0) return (folder, uids.Max());
+            if (await FindExactMessageIdAsync(folder, messageId, cancellationToken).ConfigureAwait(false) is { } uid)
+                return (folder, uid);
             if (attempt >= retries) return null;
             await Task.Delay(TimeSpan.FromMilliseconds(600), cancellationToken).ConfigureAwait(false);
             // A fresh SELECT is required before the server reports newly delivered messages.
             await folder.CloseAsync(false, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static async Task<UniqueId?> FindExactMessageIdAsync(
+        IMailFolder folder, string? messageId, CancellationToken cancellationToken)
+    {
+        var target = NormalizeMessageId(messageId);
+        if (target.Length == 0) return null;
+        var uids = await folder.SearchAsync(
+            SearchQuery.HeaderContains("Message-ID", target).And(SearchQuery.NotDeleted), cancellationToken).ConfigureAwait(false);
+        if (uids.Count == 0) return null;
+        var summaries = await folder.FetchAsync(
+            uids, new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope), cancellationToken).ConfigureAwait(false);
+        return SelectExactMessageId(summaries, uids.ToHashSet(), target);
+    }
+
+    internal static UniqueId? SelectExactMessageId(
+        IEnumerable<IMessageSummary> summaries, IReadOnlySet<UniqueId> requested, string? messageId)
+    {
+        var target = NormalizeMessageId(messageId);
+        if (target.Length == 0) return null;
+        var matches = summaries
+            .Where(summary => requested.Contains(summary.UniqueId)
+                && string.Equals(NormalizeMessageId(summary.Envelope?.MessageId), target, StringComparison.Ordinal))
+            .Select(summary => summary.UniqueId)
+            .ToArray();
+        return matches.Length == 0 ? null : matches.Max();
+    }
+
+    internal static IMessageSummary? SelectSummary(IEnumerable<IMessageSummary> summaries, UniqueId uid) =>
+        summaries.FirstOrDefault(summary => summary.UniqueId == uid);
+
+    private static string NormalizeMessageId(string? value) =>
+        value?.Trim().Trim('<', '>').Trim() ?? "";
 
     private static async Task<IMailFolder> ResolveFolderAsync(ImapSession session, string name, CancellationToken cancellationToken)
     {
@@ -789,7 +837,7 @@ internal sealed class ImapEmailAccount(MailAccount account, MailAccountCatalog c
     {
         var (folder, uid) = location;
         await ImapSession.OpenAsync(folder, FolderAccess.ReadOnly, cancellationToken).ConfigureAwait(false);
-        var summary = (await folder.FetchAsync([uid], FetchRequest(session), cancellationToken).ConfigureAwait(false)).SingleOrDefault()
+        var summary = SelectSummary(await folder.FetchAsync([uid], FetchRequest(session), cancellationToken).ConfigureAwait(false), uid)
             ?? throw MailIds.NotFound(MailIds.Generic(folder.FullName, folder.UidValidity, uid));
         var mime = await folder.GetMessageAsync(uid, cancellationToken).ConfigureAwait(false);
         var converted = await content.ConvertAsync(mime, format, loadRemoteImages, cancellationToken).ConfigureAwait(false);

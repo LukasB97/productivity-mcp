@@ -48,6 +48,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private bool _initialized;
     private bool _updatingAutostart;
     private string? _disconnectAccountKey;
+    private int _emailFormGeneration;
+    private string? _autoFilledSettingsEmail;
     private CancellationTokenSource? _connectionCancellation;
     private CancellationTokenSource? _rendererCancellation;
 
@@ -265,21 +267,25 @@ public sealed partial class MainWindowViewModel : ObservableObject
     /// <summary>Opens the mailbox form for an address that is already shown, e.g. a Google account.</summary>
     public void OpenEmailFormFor(string email) => ShowEmailForm(email);
 
+    partial void OnEmailAddressChanged(string value)
+    {
+        _emailFormGeneration++;
+        if (_autoFilledSettingsEmail is not null
+            && !string.Equals(_autoFilledSettingsEmail, value.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            ResetServerSettings();
+        }
+    }
+
     private void ShowEmailForm(string? email)
     {
         if (!CanInteract) return;
         CancelDisconnect();
+        _emailFormGeneration++;
         EmailAddress = email ?? "";
         IsEmailAddressLocked = email is not null;
         EmailPassword = "";
-        ShowServerSettings = false;
-        MailUsername = "";
-        ImapHost = "";
-        ImapPort = "993";
-        ImapSecurityIndex = 0;
-        SmtpHost = "";
-        SmtpPort = "465";
-        SmtpSecurityIndex = 0;
+        ResetServerSettings();
         ClearEmailFormError();
         HasFeedback = false;
         IsEmailFormVisible = true;
@@ -288,8 +294,10 @@ public sealed partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void CancelEmailForm()
     {
+        _emailFormGeneration++;
         IsEmailFormVisible = false;
         EmailPassword = "";
+        ResetServerSettings();
         ClearEmailFormError();
     }
 
@@ -298,14 +306,22 @@ public sealed partial class MainWindowViewModel : ObservableObject
     {
         if (!CanInteract) return;
         ClearEmailFormError();
-        var result = await _setupService.DiscoverMailServerAsync(EmailAddress);
+        var email = EmailAddress.Trim();
+        var generation = ++_emailFormGeneration;
+        var result = await _setupService.DiscoverMailServerAsync(email);
+        if (!IsEmailFormVisible || generation != _emailFormGeneration
+            || !string.Equals(EmailAddress.Trim(), email, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         switch (result)
         {
             case OperationResult<MailServerSettings?>.Success { Value: { } settings }:
-                FillServerSettings(settings);
+                FillServerSettings(settings, email);
                 break;
             case OperationResult<MailServerSettings?>.Success:
-                FillServerGuess();
+                FillServerGuess(email);
                 ShowEmailFormError("Für diese Adresse sind keine Einstellungen bekannt. Die Felder enthalten übliche Werte; prüfe sie mit den Angaben deines Anbieters.");
                 break;
             case OperationResult<MailServerSettings?>.Failure failure:
@@ -318,6 +334,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private async AsyncTask ConnectEmailAsync()
     {
         if (!CanInteract) return;
+        _emailFormGeneration++;
         ClearEmailFormError();
         MailServerSettings? settings = null;
         if (ShowServerSettings && !TryReadServerSettings(out settings)) return;
@@ -339,7 +356,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 if (error.Field == "settings")
                 {
                     ShowServerSettings = true;
-                    if (string.IsNullOrWhiteSpace(ImapHost)) FillServerGuess();
+                    if (string.IsNullOrWhiteSpace(ImapHost)) FillServerGuess(request.Email.Trim());
                 }
 
                 ShowEmailFormError(error.Message);
@@ -379,8 +396,22 @@ public sealed partial class MainWindowViewModel : ObservableObject
         return true;
     }
 
-    private void FillServerSettings(MailServerSettings settings)
+    private void ResetServerSettings()
     {
+        _autoFilledSettingsEmail = null;
+        ShowServerSettings = false;
+        MailUsername = "";
+        ImapHost = "";
+        ImapPort = "993";
+        ImapSecurityIndex = 0;
+        SmtpHost = "";
+        SmtpPort = "465";
+        SmtpSecurityIndex = 0;
+    }
+
+    private void FillServerSettings(MailServerSettings settings, string? autoFilledForEmail = null)
+    {
+        _autoFilledSettingsEmail = autoFilledForEmail;
         ShowServerSettings = true;
         MailUsername = settings.Username ?? "";
         ImapHost = settings.Imap.Host;
@@ -391,13 +422,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
         SmtpSecurityIndex = SecurityIndex(settings.Smtp.Security);
     }
 
-    private void FillServerGuess()
+    private void FillServerGuess(string email)
     {
-        var domain = EmailAddress.Contains('@', StringComparison.Ordinal) ? EmailAddress[(EmailAddress.LastIndexOf('@') + 1)..].Trim() : "";
+        var domain = email.Contains('@', StringComparison.Ordinal) ? email[(email.LastIndexOf('@') + 1)..].Trim() : "";
         if (domain.Length == 0) return;
         FillServerSettings(new MailServerSettings(
             new MailServer($"imap.{domain}", 993, MailSecurity.SslOnConnect),
-            new MailServer($"smtp.{domain}", 465, MailSecurity.SslOnConnect)));
+            new MailServer($"smtp.{domain}", 465, MailSecurity.SslOnConnect)), email);
     }
 
     private void ShowEmailFormError(string message)

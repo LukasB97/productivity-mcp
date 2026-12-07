@@ -73,7 +73,14 @@ internal sealed class ImapSession : IAsyncDisposable
         await client.ConnectAsync(account.Smtp.Host, account.Smtp.Port, Socket(account.Smtp.Security), cancellationToken).ConfigureAwait(false);
         await client.AuthenticateAsync(account.Username, password, cancellationToken).ConfigureAwait(false);
         await client.SendAsync(message, cancellationToken).ConfigureAwait(false);
-        await client.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (client.IsConnected) await client.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or SmtpProtocolException or ServiceNotConnectedException)
+        {
+            // The message was already accepted by SMTP; a failed QUIT does not undo delivery.
+        }
     }
 
     /// <summary>Verifies IMAP and SMTP sign-in without changing the mailbox.</summary>

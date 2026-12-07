@@ -107,9 +107,18 @@ public sealed class EmailTests
             var parsed = EmailContentService.Parse(EmailContentService.ToRaw(mime));
 
             Assert.AreEqual("Test", parsed.Subject);
+            StringAssert.EndsWith(mime.MessageId, "@example.com");
             StringAssert.Contains(parsed.HtmlBody, "<h1>Heading</h1>");
             StringAssert.Contains(parsed.TextBody, "Heading");
             Assert.AreEqual("sample.txt", parsed.Attachments.OfType<MimePart>().Single().FileName);
+
+            var draft = EmailContentService.ComposeDraft("sender@example.com", new EmailDraftInput
+            {
+                To = ["recipient@example.com"],
+                Subject = "Draft",
+                Body = new(EmailComposeFormat.Markdown, "Hello"),
+            });
+            StringAssert.EndsWith(draft.MessageId, "@example.com");
         }
         finally { File.Delete(path); }
     }

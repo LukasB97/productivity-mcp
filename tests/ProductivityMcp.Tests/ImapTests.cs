@@ -32,8 +32,64 @@ public sealed class ImapTests
         Assert.AreEqual(2, terms.OfType<TextSearchQuery>().Count(term => term.Term == SearchTerm.FromContains));
         Assert.IsTrue(terms.OfType<TextSearchQuery>().Any(term => term.Term == SearchTerm.SubjectContains && term.Text == "Invoice"));
         Assert.IsTrue(terms.Any(term => term.Term == SearchTerm.NotSeen));
+        Assert.IsTrue(terms.Any(term => term.Term == SearchTerm.NotDeleted));
         Assert.IsTrue(Flatten(query, includeBinary: true).OfType<BinarySearchQuery>().Any(term => term.Term == SearchTerm.Or));
         Assert.IsNull(scope.Mailbox);
+    }
+
+    [TestMethod]
+    public void GenericSearch_ExcludesDeletedMessagesForNullFilterWithoutInvertingNegation()
+    {
+        var (nullQuery, _) = ImapSearch.Build(null);
+        Assert.AreEqual(SearchTerm.NotDeleted, nullQuery.Term);
+
+        var (negatedQuery, _) = ImapSearch.Build(new EmailFilter { Not = new EmailFilter { Subject = "spam" } });
+        var top = Assert.IsInstanceOfType<BinarySearchQuery>(negatedQuery);
+        Assert.AreEqual(SearchTerm.And, top.Term);
+        Assert.AreEqual(SearchTerm.NotDeleted, top.Left.Term);
+        Assert.IsFalse(Flatten(top.Right).Any(term => term.Term == SearchTerm.NotDeleted));
+    }
+
+    [TestMethod]
+    public void ExactMessageIdSelection_RejectsSubstringsAndIgnoresUnsolicitedSummaries()
+    {
+        var uid10 = new UniqueId(1, 10);
+        var uid20 = new UniqueId(1, 20);
+        var uid99 = new UniqueId(1, 99);
+        var summaries = new IMessageSummary[]
+        {
+            new MessageSummary(0) { UniqueId = uid10, Envelope = new Envelope { MessageId = "abc@example.com" } },
+            new MessageSummary(1) { UniqueId = uid20, Envelope = new Envelope { MessageId = "x-abc@example.com" } },
+            new MessageSummary(2) { UniqueId = uid99, Envelope = new Envelope { MessageId = "abc@example.com" } },
+        };
+        var requested = new HashSet<UniqueId> { uid10, uid20 };
+
+        Assert.AreEqual(uid10, ImapEmailAccount.SelectExactMessageId(summaries, requested, "abc@example.com"));
+        Assert.AreEqual(uid10, ImapEmailAccount.SelectExactMessageId(summaries, requested, "<abc@example.com>"));
+        Assert.IsNull(ImapEmailAccount.SelectExactMessageId(summaries, requested, "abc"));
+        Assert.IsNull(ImapEmailAccount.SelectExactMessageId(summaries, requested, "@example.com"));
+        Assert.IsNull(ImapEmailAccount.SelectExactMessageId(summaries, requested, "<>"));
+        Assert.AreEqual(uid10, ImapEmailAccount.SelectSummary(summaries, uid10)?.UniqueId);
+        Assert.IsNull(ImapEmailAccount.SelectSummary(summaries, new UniqueId(1, 77)));
+    }
+
+    [TestMethod]
+    public async System.Threading.Tasks.Task RunAfterSend_KeepsConfirmedResultOnMailErrorsAndRethrowsCancellation()
+    {
+        var fallback = "receipt";
+
+        Assert.AreEqual(fallback, await ImapEmailAccount.RunAfterSendAsync<string>(
+            () => throw new MailKit.Net.Imap.ImapCommandException(MailKit.Net.Imap.ImapCommandResponse.No, "OVERQUOTA"),
+            fallback));
+        Assert.AreEqual(fallback, await ImapEmailAccount.RunAfterSendAsync<string>(
+            () => throw new IOException("connection dropped"),
+            fallback));
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => ImapEmailAccount.RunAfterSendAsync<string>(
+            () => throw new OperationCanceledException(),
+            fallback));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ImapEmailAccount.RunAfterSendAsync<string>(
+            () => throw new InvalidOperationException("bug"),
+            fallback));
     }
 
     [TestMethod]

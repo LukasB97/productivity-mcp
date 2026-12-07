@@ -30,13 +30,13 @@ internal static class ImapSearch
 {
     public static (SearchQuery Query, ImapSearchScope Scope) Build(EmailFilter? filter)
     {
-        if (filter is null) return (SearchQuery.All, new(null, null, null, null, null));
+        if (filter is null) return (SearchQuery.NotDeleted, new(null, null, null, null, null));
         if (filter.Mailbox is not null && filter.Labels is { Count: > 0 })
             throw Unsupported("mailbox and labels cannot be combined for this account; labels select folders.", "filter.labels");
         if (filter.Important is not null)
             throw Unsupported("important is only available for Gmail accounts.", "filter.important");
 
-        var terms = new List<SearchQuery>();
+        var terms = new List<SearchQuery> { SearchQuery.NotDeleted };
         // IMAP dates have day precision in the server's time zone. Widen by a day and compare exactly afterwards.
         if (filter.After is { } after) terms.Add(SearchQuery.DeliveredAfter(after.UtcDateTime.Date.AddDays(-1)));
         if (filter.Before is { } before) terms.Add(SearchQuery.DeliveredBefore(before.UtcDateTime.Date.AddDays(2)));

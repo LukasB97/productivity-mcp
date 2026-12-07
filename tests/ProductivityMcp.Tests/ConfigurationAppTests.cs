@@ -186,6 +186,61 @@ public sealed class ConfigurationAppTests
     }
 
     [TestMethod]
+    public async System.Threading.Tasks.Task ViewModel_EmailFormClearsAutoDiscoveredSettingsWhenAddressChanges()
+    {
+        var gmail = new MailServerSettings(
+            new MailServer("imap.gmail.com", 993, MailSecurity.SslOnConnect),
+            new MailServer("smtp.gmail.com", 465, MailSecurity.SslOnConnect));
+        var service = new FakeSetupService(connected: true)
+        {
+            DiscoverAsync = (_, _) => System.Threading.Tasks.Task.FromResult<OperationResult<MailServerSettings?>>(
+                OperationResult.Ok<MailServerSettings?>(gmail)),
+        };
+        var viewModel = new MainWindowViewModel(service);
+        await viewModel.InitializeAsync();
+
+        viewModel.OpenEmailFormCommand.Execute(null);
+        viewModel.EmailAddress = "alex@gmail.com";
+        await viewModel.DetectServerSettingsCommand.ExecuteAsync(null);
+        Assert.IsTrue(viewModel.ShowServerSettings);
+        Assert.AreEqual("imap.gmail.com", viewModel.ImapHost);
+
+        viewModel.EmailAddress = "alex@gmx.de";
+        Assert.IsFalse(viewModel.ShowServerSettings);
+        Assert.AreEqual("", viewModel.ImapHost);
+
+        viewModel.EmailPassword = "gmx-password";
+        await viewModel.ConnectEmailCommand.ExecuteAsync(null);
+        Assert.AreEqual(new MailConnectionRequest("alex@gmx.de", "gmx-password", null), service.LastEmailRequest);
+    }
+
+    [TestMethod]
+    public async System.Threading.Tasks.Task ViewModel_EmailFormIgnoresLateDiscoveryResponseAfterAddressChanges()
+    {
+        var gmail = new MailServerSettings(
+            new MailServer("imap.gmail.com", 993, MailSecurity.SslOnConnect),
+            new MailServer("smtp.gmail.com", 465, MailSecurity.SslOnConnect));
+        var pending = new TaskCompletionSource<OperationResult<MailServerSettings?>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new FakeSetupService(connected: true)
+        {
+            DiscoverAsync = (_, _) => pending.Task,
+        };
+        var viewModel = new MainWindowViewModel(service);
+        await viewModel.InitializeAsync();
+
+        viewModel.OpenEmailFormCommand.Execute(null);
+        viewModel.EmailAddress = "alex@gmail.com";
+        var detecting = viewModel.DetectServerSettingsCommand.ExecuteAsync(null);
+
+        viewModel.EmailAddress = "alex@gmx.de";
+        pending.SetResult(OperationResult.Ok<MailServerSettings?>(gmail));
+        await detecting;
+
+        Assert.IsFalse(viewModel.ShowServerSettings);
+        Assert.AreEqual("", viewModel.ImapHost);
+    }
+
+    [TestMethod]
     public void MultiProvider_ExcludesLegacyGmailOnlyAccountsFromCalendarAndTasks()
     {
         using var files = TestFiles.Create();
@@ -334,9 +389,12 @@ public sealed class ConfigurationAppTests
 
         public OperationError? EmailFailure { get; set; }
 
+        public Func<string, CancellationToken, System.Threading.Tasks.Task<OperationResult<MailServerSettings?>>>? DiscoverAsync { get; set; }
+
         public System.Threading.Tasks.Task<OperationResult<MailServerSettings?>> DiscoverMailServerAsync(
             string email, CancellationToken cancellationToken = default) =>
-            System.Threading.Tasks.Task.FromResult<OperationResult<MailServerSettings?>>(OperationResult.Ok<MailServerSettings?>(null));
+            DiscoverAsync?.Invoke(email, cancellationToken)
+            ?? System.Threading.Tasks.Task.FromResult<OperationResult<MailServerSettings?>>(OperationResult.Ok<MailServerSettings?>(null));
 
         public System.Threading.Tasks.Task<OperationResult<ConnectionSummary>> ConnectEmailAsync(
             MailConnectionRequest request, CancellationToken cancellationToken = default)
